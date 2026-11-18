@@ -249,6 +249,7 @@ async fn sqlite_quarantine_repo_persists_verdicts_across_restarts() {
             },
             destination_path: None,
             inspected_at: base_time,
+            purged_at: None,
         },
         InspectionReport {
             id: None,
@@ -266,6 +267,7 @@ async fn sqlite_quarantine_repo_persists_verdicts_across_restarts() {
             },
             destination_path: Some(PathBuf::from("/quarantine/isolated/invoice.pdf")),
             inspected_at: base_time + ChronoDuration::seconds(1),
+            purged_at: None,
         },
         InspectionReport {
             id: None,
@@ -282,6 +284,7 @@ async fn sqlite_quarantine_repo_persists_verdicts_across_restarts() {
             },
             destination_path: Some(PathBuf::from("/quarantine/isolated/installer.exe")),
             inspected_at: base_time + ChronoDuration::seconds(2),
+            purged_at: None,
         },
         InspectionReport {
             id: None,
@@ -299,6 +302,7 @@ async fn sqlite_quarantine_repo_persists_verdicts_across_restarts() {
             },
             destination_path: Some(PathBuf::from("/quarantine/isolated/archive.zip")),
             inspected_at: base_time + ChronoDuration::seconds(3),
+            purged_at: None,
         },
         InspectionReport {
             id: None,
@@ -313,6 +317,7 @@ async fn sqlite_quarantine_repo_persists_verdicts_across_restarts() {
             verdict: SecurityVerdict::Clean,
             destination_path: Some(PathBuf::from("/approved/course_video.mp4")),
             inspected_at: base_time + ChronoDuration::seconds(4),
+            purged_at: None,
         },
     ];
 
@@ -772,6 +777,7 @@ async fn sqlite_store_supports_concurrent_tokio_tasks_and_preserves_0600_wal_per
                     },
                     destination_path: Some(PathBuf::from(format!("/approved/item_{idx}.pdf"))),
                     inspected_at: base_time + ChronoDuration::milliseconds(idx as i64),
+                    purged_at: None,
                 };
 
                 repo.save_report(&report)
@@ -819,6 +825,7 @@ async fn sqlite_store_supports_concurrent_tokio_tasks_and_preserves_0600_wal_per
             verdict: SecurityVerdict::Clean,
             destination_path: Some(PathBuf::from("/approved/joined.pdf")),
             inspected_at: base_time + ChronoDuration::seconds(1),
+            purged_at: None,
         };
         let extra_write_fut = secondary_store.save_report(&joined_report);
         let extra_read_fut = store.list_recent_reports(25);
@@ -865,6 +872,7 @@ async fn sqlite_store_supports_concurrent_tokio_tasks_and_preserves_0600_wal_per
                 verdict: SecurityVerdict::Clean,
                 destination_path: Some(PathBuf::from("/approved/reopened.pdf")),
                 inspected_at: Utc::now(),
+                purged_at: None,
             })
             .await
             .expect("save_report after reopen");
@@ -1190,6 +1198,7 @@ async fn sqlite_store_hardens_preexisting_permissive_db_and_wal_before_open_and_
                 verdict: SecurityVerdict::Clean,
                 destination_path: Some(PathBuf::from("/approved/initial.pdf")),
                 inspected_at: Utc::now(),
+                purged_at: None,
             })
             .await
             .expect("initial write");
@@ -1221,6 +1230,7 @@ async fn sqlite_store_hardens_preexisting_permissive_db_and_wal_before_open_and_
             verdict: SecurityVerdict::Clean,
             destination_path: Some(PathBuf::from("/approved/after_reopen.pdf")),
             inspected_at: Utc::now(),
+            purged_at: None,
         })
         .await
         .expect("write after reopen");

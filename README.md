@@ -95,17 +95,19 @@ sentinel_guard/
 ├── Makefile                           # Automação de build (Vue + Rust), testes, lint e auditoria
 ├── .env.example                       # Modelo de variáveis de ambiente para bootstrap
 ├── migrations/
-│   └── 20261114000001_init.sql        # Schema inicial SQLite (system_config, quarantine_logs)
+│   ├── 20261114000001_init.sql               # Schema inicial SQLite (system_config, quarantine_logs)
+│   └── 20261118000002_add_purged_status.sql  # Colunas de auditoria purged_at e purged_by (Marco 4)
 ├── src/
 │   ├── lib.rs                         # Exposição pública das camadas da arquitetura
 │   ├── main.rs                        # Composition root, validação fail-fast e loop do daemon
 │   ├── domain/                        # Núcleo puro de domínio (sem dependências de infraestrutura)
 │   │   ├── entities.rs                # FileArtifact, SecurityVerdict, InspectionReport, RuntimeConfig, NetworkAlert
 │   │   ├── errors.rs                  # Enum DomainError (thiserror)
-│   │   ├── path_policy.rs             # Políticas de sanitização, bloqueio de dirs do sistema e anti-traversal
-│   │   └── ports.rs                   # Traits/Portas: HashCalculator, MimeValidator, FileScanner, QuarantineMover, ConfigStore, QuarantineRepo
+│   │   ├── path_policy.rs             # Políticas de sanitização, bloqueio de dirs do sistema, anti-traversal e resolve_isolated_file_path
+│   │   └── ports.rs                   # Traits/Portas: HashCalculator, MimeValidator, FileScanner, QuarantineMover, IsolatedFilePurger, ConfigStore, QuarantineRepo
 │   ├── application/                   # Casos de uso orquestrando regras e portas do domínio
 │   │   ├── inspect_file.rs            # InspectFileUseCase (pipeline completo de inspeção e disposição)
+│   │   ├── purge_isolated_file.rs     # PurgeIsolatedFileUseCase (exclusão definitiva de arquivos isolados)
 │   │   └── update_config.rs           # UpdateConfigUseCase (validação de caminhos, persistência e hot-reload)
 │   ├── infrastructure/                # Adaptadores concretos de I/O e serviços externos
 │   │   ├── config_env.rs              # BootstrapConfig (.env com proteção secrecy::SecretString)
@@ -125,7 +127,8 @@ sentinel_guard/
     ├── m2_clamav_integration.rs
     ├── m2_suricata_integration.rs
     ├── m3_api_sse_integration.rs
-    └── m3_static_assets_integration.rs
+    ├── m3_static_assets_integration.rs
+    └── m4_purge_integration.rs
 ```
 
 ---
@@ -258,10 +261,11 @@ Authorization: Bearer <ADMIN_API_TOKEN>
 | :--- | :--- | :--- |
 | `GET` | `/api/v1/health` | Verifica saúde do serviço (`status: "ok"`), retorna o snapshot atual de `RuntimeConfig` e a contagem `sse_subscribers`. |
 | `GET` | `/api/v1/reports` | Lista os relatórios recentes de inspeção (`?limit=50` por padrão; valor limitado entre `1` e `500`), ordenados do mais recente para o mais antigo. |
+| `DELETE` | `/api/v1/reports/{id}/file` | Exclui definitivamente o arquivo físico isolado em `<quarantine_dir>/.isolated/` (rejeita `Clean` com `409 Conflict`, suporta idempotência, grava `purged_at`/`purged_by` e emite evento SSE `file_purged`). |
 | `GET` | `/api/v1/alerts` | Sincroniza o `eve.json` do Suricata e retorna os alertas ativos dentro da janela de correlação (`alerts` e `count`). |
 | `GET` | `/api/v1/config` | Retorna o `RuntimeConfig` ativo (`quarantine_dir`, `approved_dir`, `clamd_socket_path`, `suricata_eve_path`, `updated_at`). |
 | `PATCH` | `/api/v1/config` | Valida e persiste novos caminhos no SQLite, atualiza a configuração em memória, realiza *hot-reload* do `InotifyWatcher` e transmite o evento SSE `config_updated`. |
-| `GET` | `/api/v1/events/stream` | Stream contínuo **Server-Sent Events (`text/event-stream`)** com *keep-alive* a cada `15s` emitindo eventos `inspection_completed`, `network_alert_detected`, `config_updated` e `lagged`. |
+| `GET` | `/api/v1/events/stream` | Stream contínuo **Server-Sent Events (`text/event-stream`)** com *keep-alive* a cada `15s` emitindo eventos `inspection_completed`, `network_alert_detected`, `config_updated`, `file_purged` e `lagged`. |
 
 ### Exemplos de uso com `curl`
 
@@ -316,7 +320,14 @@ curl -sS -X PATCH \
 
 *(Os campos `clamd_socket_path` e `suricata_eve_path` são opcionais e podem receber `null` para manter os caminhos atualmente configurados.)*
 
-**6. Assinar eventos em tempo real via SSE (`GET /api/v1/events/stream`):**
+**6. Excluir definitivamente um arquivo isolado (`DELETE /api/v1/reports/{id}/file`):**
+
+```bash
+curl -sS -X DELETE -H "Authorization: Bearer $SENTINEL_TOKEN" \
+  http://127.0.0.1:8080/api/v1/reports/1/file | jq .
+```
+
+**7. Assinar eventos em tempo real via SSE (`GET /api/v1/events/stream`):**
 
 ```bash
 curl -N -H "Authorization: Bearer $SENTINEL_TOKEN" \

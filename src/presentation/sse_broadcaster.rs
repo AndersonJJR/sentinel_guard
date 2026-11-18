@@ -42,6 +42,15 @@ pub enum SseEvent {
         /// Newly persisted runtime configuration.
         config: RuntimeConfig,
     },
+    /// Emitted when an isolated file is permanently deleted via the admin API.
+    FilePurged {
+        /// Primary key of the purged inspection report.
+        report_id: i64,
+        /// Sanitized file name of the purged file.
+        file_name: String,
+        /// ISO-8601 UTC timestamp when the file was purged.
+        purged_at: String,
+    },
 }
 
 impl SseEvent {
@@ -51,6 +60,7 @@ impl SseEvent {
             Self::InspectionCompleted { .. } => "inspection_completed",
             Self::NetworkAlertDetected { .. } => "network_alert_detected",
             Self::ConfigUpdated { .. } => "config_updated",
+            Self::FilePurged { .. } => "file_purged",
         }
     }
 }
@@ -210,6 +220,7 @@ mod tests {
             verdict: SecurityVerdict::Clean,
             destination_path: Some(PathBuf::from(format!("/var/sentinel/approved/{name}"))),
             inspected_at: Utc::now(),
+            purged_at: None,
         }
     }
 
@@ -383,6 +394,23 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<SseEvent>(config_json).expect("round-trip"),
             config
+        );
+
+        let purged = SseEvent::FilePurged {
+            report_id: 42,
+            file_name: "payload.exe".to_string(),
+            purged_at: "2026-11-18T12:34:56Z".to_string(),
+        };
+        let purged_json: serde_json::Value =
+            serde_json::to_value(&purged).expect("serialize file_purged");
+        assert_eq!(purged.event_name(), "file_purged");
+        assert_eq!(purged_json["event_type"], "file_purged");
+        assert_eq!(purged_json["report_id"], 42);
+        assert_eq!(purged_json["file_name"], "payload.exe");
+        assert_eq!(purged_json["purged_at"], "2026-11-18T12:34:56Z");
+        assert_eq!(
+            serde_json::from_value::<SseEvent>(purged_json).expect("round-trip"),
+            purged
         );
     }
 }

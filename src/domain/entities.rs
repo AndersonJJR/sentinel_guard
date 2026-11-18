@@ -81,6 +81,8 @@ pub struct InspectionReport {
     pub destination_path: Option<PathBuf>,
     /// UTC timestamp when the inspection completed.
     pub inspected_at: DateTime<Utc>,
+    /// ISO-8601 UTC timestamp when the isolated physical file was permanently purged, if applicable.
+    pub purged_at: Option<String>,
 }
 
 /// Dynamically reloadable runtime paths persisted in storage and cached in memory.

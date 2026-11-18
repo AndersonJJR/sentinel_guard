@@ -36,4 +36,12 @@ pub enum DomainError {
     /// Quarantine file movement or permission hardening failure.
     #[error("Quarantine error: {0}")]
     QuarantineError(String),
+
+    /// Requested inspection report was not found in storage.
+    #[error("Inspection report {0} not found")]
+    ReportNotFound(i64),
+
+    /// Domain state conflict (e.g., attempting to purge a Clean file).
+    #[error("Conflict: {0}")]
+    Conflict(String),
 }

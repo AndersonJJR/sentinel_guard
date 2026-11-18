@@ -3,12 +3,12 @@
 use std::fmt;
 use std::sync::Arc;
 
-use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{DefaultBodyLimit, Query, Request, State};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get};
+use axum::routing::{any, delete, get};
 use axum::{Json, Router};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
 
+use crate::application::purge_isolated_file::PurgeIsolatedFileUseCase;
 use crate::application::update_config::{UpdateConfigRequest, UpdateConfigUseCase};
 use crate::domain::entities::{InspectionReport, NetworkAlert, RuntimeConfig};
 use crate::domain::errors::DomainError;
@@ -49,6 +50,8 @@ pub struct ApiState {
     pub runtime_config: Arc<RwLock<RuntimeConfig>>,
     /// Use case validating, persisting, and reloading runtime configuration.
     pub update_config_use_case: Arc<UpdateConfigUseCase>,
+    /// Use case permanently purging isolated files from disk and recording audit state.
+    pub purge_isolated_file_use_case: Arc<PurgeIsolatedFileUseCase>,
     /// Suricata `eve.json` streaming tailer and network alert correlator.
     pub suricata_correlator: Arc<SuricataCorrelator>,
     /// Broadcast hub for real-time SSE notifications.
@@ -111,6 +114,17 @@ pub struct AlertsResponse {
     pub count: usize,
 }
 
+/// Response payload for `DELETE /api/v1/reports/{id}/file`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeReportFileResponse {
+    /// Primary key of the purged inspection report.
+    pub report_id: i64,
+    /// ISO-8601 UTC timestamp when the file was purged.
+    pub purged_at: String,
+    /// Purge status (`"purged"`).
+    pub status: String,
+}
+
 /// Builds the authenticated Axum router for all `/api/v1` REST and SSE endpoints.
 pub fn build_api_router(state: Arc<ApiState>) -> Router {
     let auth_layer = middleware::from_fn_with_state(state.clone(), bearer_auth_middleware);
@@ -118,6 +132,7 @@ pub fn build_api_router(state: Arc<ApiState>) -> Router {
     let v1_router = Router::new()
         .route("/health", get(health_handler))
         .route("/reports", get(reports_handler))
+        .route("/reports/{id}/file", delete(purge_report_file_handler))
         .route("/alerts", get(alerts_handler))
         .route(
             "/config",
@@ -286,6 +301,31 @@ async fn events_stream_handler(State(state): State<Arc<ApiState>>) -> impl IntoR
     state.sse_broadcaster.into_sse_response()
 }
 
+async fn purge_report_file_handler(
+    State(state): State<Arc<ApiState>>,
+    path: Result<AxumPath<i64>, PathRejection>,
+) -> Result<Json<PurgeReportFileResponse>, ApiError> {
+    let AxumPath(report_id) = path.map_err(ApiError::from_path_rejection)?;
+    let outcome = state
+        .purge_isolated_file_use_case
+        .execute(report_id)
+        .await?;
+
+    if outcome.newly_purged {
+        let _ = state.sse_broadcaster.publish(SseEvent::FilePurged {
+            report_id: outcome.report_id,
+            file_name: outcome.file_name,
+            purged_at: outcome.purged_at.clone(),
+        });
+    }
+
+    Ok(Json(PurgeReportFileResponse {
+        report_id: outcome.report_id,
+        purged_at: outcome.purged_at,
+        status: "purged".to_string(),
+    }))
+}
+
 async fn api_not_found_handler() -> Response {
     api_error_response(
         StatusCode::NOT_FOUND,
@@ -343,6 +383,14 @@ impl ApiError {
         }
     }
 
+    fn from_path_rejection(rejection: PathRejection) -> Self {
+        Self::Http {
+            status: rejection.status(),
+            error: "bad_request",
+            message: rejection.body_text(),
+        }
+    }
+
     fn from_json_rejection(rejection: JsonRejection) -> Self {
         let status = rejection.status();
         let error = match status {
@@ -380,6 +428,12 @@ impl IntoResponse for ApiError {
                 DomainError::InvalidPath(_) | DomainError::ConfigError(_) => {
                     api_error_response(StatusCode::BAD_REQUEST, "bad_request", err.to_string())
                 }
+                DomainError::ReportNotFound(_) => {
+                    api_error_response(StatusCode::NOT_FOUND, "not_found", err.to_string())
+                }
+                DomainError::Conflict(_) => {
+                    api_error_response(StatusCode::CONFLICT, "conflict", err.to_string())
+                }
                 DomainError::StorageError(_)
                 | DomainError::IoError(_)
                 | DomainError::InspectionError(_)
@@ -411,6 +465,7 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::domain::entities::{FileArtifact, SecurityVerdict};
+    use crate::infrastructure::fs_watcher::FsQuarantineMover;
 
     use super::*;
 
@@ -492,6 +547,28 @@ mod tests {
             let guard = self.reports.lock().expect("mock lock");
             Ok(guard.iter().take(limit as usize).cloned().collect())
         }
+
+        async fn find_report_by_id(
+            &self,
+            id: i64,
+        ) -> Result<Option<InspectionReport>, DomainError> {
+            let guard = self.reports.lock().expect("mock lock");
+            Ok(guard.iter().find(|r| r.id == Some(id)).cloned())
+        }
+
+        async fn mark_report_purged(
+            &self,
+            id: i64,
+            purged_at: &str,
+            _purged_by: &str,
+        ) -> Result<(), DomainError> {
+            let mut guard = self.reports.lock().expect("mock lock");
+            if let Some(report) = guard.iter_mut().find(|r| r.id == Some(id)) {
+                report.purged_at = Some(purged_at.to_string());
+                return Ok(());
+            }
+            Err(DomainError::ReportNotFound(id))
+        }
     }
 
     struct TestHarness {
@@ -519,6 +596,7 @@ mod tests {
             verdict: SecurityVerdict::Clean,
             destination_path: Some(PathBuf::from(format!("/var/sentinel/approved/{name}"))),
             inspected_at: Utc::now(),
+            purged_at: None,
         }
     }
 
@@ -557,6 +635,11 @@ mod tests {
             runtime_config.clone(),
             watcher_tx,
         ));
+        let purge_isolated_file_use_case = Arc::new(PurgeIsolatedFileUseCase::new(
+            quarantine_repo.clone(),
+            Arc::new(FsQuarantineMover::new()),
+            runtime_config.clone(),
+        ));
         let suricata_correlator = Arc::new(SuricataCorrelator::new(runtime_config.clone()));
         let sse_broadcaster = Arc::new(SseBroadcaster::new());
 
@@ -565,6 +648,7 @@ mod tests {
             quarantine_repo: quarantine_repo.clone(),
             runtime_config,
             update_config_use_case,
+            purge_isolated_file_use_case,
             suricata_correlator,
             sse_broadcaster,
             admin_api_token: SecretString::from(token.to_string()),

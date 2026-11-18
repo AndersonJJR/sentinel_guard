@@ -12,8 +12,10 @@ use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watche
 use tokio::sync::{mpsc, watch};
 
 use crate::domain::errors::DomainError;
-use crate::domain::path_policy::{reject_forbidden_system_dir, sanitize_file_name};
-use crate::domain::ports::QuarantineMover;
+use crate::domain::path_policy::{
+    reject_forbidden_system_dir, resolve_isolated_file_path, sanitize_file_name,
+};
+use crate::domain::ports::{IsolatedFilePurger, QuarantineMover};
 use crate::infrastructure::magic_bytes::STREAM_CHUNK_SIZE;
 
 const WRITE_PROBE_PREFIX: &str = ".sentinel_guard_write_probe_";
@@ -283,6 +285,83 @@ impl QuarantineMover for FsQuarantineMover {
         quarantine_dir: &Path,
     ) -> Result<PathBuf, DomainError> {
         self.safe_move_file(source, quarantine_dir, true).await
+    }
+}
+
+#[async_trait]
+impl IsolatedFilePurger for FsQuarantineMover {
+    async fn purge_isolated_file(
+        &self,
+        quarantine_dir: &Path,
+        sanitized_name: &str,
+    ) -> Result<(), DomainError> {
+        let _ = resolve_isolated_file_path(quarantine_dir, sanitized_name)?;
+        let quarantine_dir_owned = quarantine_dir.to_path_buf();
+        let sanitized_name_owned = sanitized_name.to_owned();
+
+        tokio::task::spawn_blocking(move || -> Result<(), DomainError> {
+            let canonical_quarantine =
+                validate_real_directory(&quarantine_dir_owned, "quarantine_dir")?;
+            let isolated_dir = canonical_quarantine.join(ISOLATED_SUBDIR_NAME);
+
+            match std::fs::symlink_metadata(&isolated_dir) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(DomainError::PathTraversalAttempt(format!(
+                            "Isolated directory must not be a symlink: {}",
+                            isolated_dir.display()
+                        )));
+                    }
+                    if !meta.is_dir() {
+                        return Err(DomainError::InvalidPath(format!(
+                            "Isolated path is not a directory: {}",
+                            isolated_dir.display()
+                        )));
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(DomainError::IoError(err)),
+            }
+
+            let canonical_isolated = std::fs::canonicalize(&isolated_dir)?;
+            reject_forbidden_system_dir(&canonical_isolated)?;
+            if canonical_isolated != isolated_dir {
+                return Err(DomainError::PathTraversalAttempt(format!(
+                    "Canonical isolated directory mismatch: {}",
+                    canonical_isolated.display()
+                )));
+            }
+
+            let target_path =
+                resolve_isolated_file_path(&canonical_quarantine, &sanitized_name_owned)?;
+
+            match std::fs::symlink_metadata(&target_path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(DomainError::PathTraversalAttempt(format!(
+                            "Refusing to purge symlink inside isolated directory: {}",
+                            target_path.display()
+                        )));
+                    }
+                    if meta.is_dir() || !meta.file_type().is_file() {
+                        return Err(DomainError::InvalidPath(format!(
+                            "Refusing to purge non-regular file inside isolated directory: {}",
+                            target_path.display()
+                        )));
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(DomainError::IoError(err)),
+            }
+
+            match std::fs::remove_file(&target_path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(DomainError::IoError(err)),
+            }
+        })
+        .await
+        .map_err(|err| DomainError::QuarantineError(format!("File purge task failed: {err}")))?
     }
 }
 

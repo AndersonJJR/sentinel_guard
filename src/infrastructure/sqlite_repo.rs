@@ -15,6 +15,8 @@ use crate::domain::path_policy::reject_forbidden_system_dir;
 use crate::domain::ports::{ConfigStore, QuarantineRepo};
 
 const INIT_MIGRATION_SQL: &str = include_str!("../../migrations/20261114000001_init.sql");
+const ADD_PURGED_STATUS_MIGRATION_SQL: &str =
+    include_str!("../../migrations/20261118000002_add_purged_status.sql");
 
 /// SQLite-backed repository for runtime configuration and quarantine inspection logs.
 #[derive(Debug, Clone)]
@@ -47,6 +49,7 @@ struct RawInspectionReport {
     verdict_type: String,
     verdict_detail: Option<String>,
     inspected_at: String,
+    purged_at: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -116,6 +119,7 @@ impl SqliteStore {
             raw_conn
                 .execute_batch(INIT_MIGRATION_SQL)
                 .map_err(map_storage_err)?;
+            apply_purged_status_migration_if_needed(raw_conn)?;
             Ok(())
         })
         .await
@@ -274,7 +278,8 @@ impl QuarantineRepo for SqliteStore {
                         .prepare(
                             r#"
                         SELECT id, file_name, source_path, destination_path, sha256_hash,
-                               size_bytes, detected_mime, verdict_type, verdict_detail, inspected_at
+                               size_bytes, detected_mime, verdict_type, verdict_detail, inspected_at,
+                               purged_at
                         FROM quarantine_logs
                         ORDER BY inspected_at DESC, id DESC
                         LIMIT ?1
@@ -283,20 +288,7 @@ impl QuarantineRepo for SqliteStore {
                         .map_err(map_storage_err)?;
 
                     let raw_rows = stmt
-                        .query_map(params![limit_i64], |row| {
-                            Ok(RawInspectionReport {
-                                id: row.get("id")?,
-                                file_name: row.get("file_name")?,
-                                source_path: row.get("source_path")?,
-                                destination_path: row.get("destination_path")?,
-                                sha256_hash: row.get("sha256_hash")?,
-                                size_bytes: row.get("size_bytes")?,
-                                detected_mime: row.get("detected_mime")?,
-                                verdict_type: row.get("verdict_type")?,
-                                verdict_detail: row.get("verdict_detail")?,
-                                inspected_at: row.get("inspected_at")?,
-                            })
-                        })
+                        .query_map(params![limit_i64], row_to_raw_inspection_report)
                         .map_err(map_storage_err)?
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(map_storage_err)?;
@@ -304,6 +296,66 @@ impl QuarantineRepo for SqliteStore {
                     raw_rows.into_iter().map(raw_to_inspection_report).collect()
                 },
             )
+            .await
+            .map_err(map_call_err)
+    }
+
+    async fn find_report_by_id(&self, id: i64) -> Result<Option<InspectionReport>, DomainError> {
+        self.conn
+            .call(
+                move |raw_conn| -> Result<Option<InspectionReport>, DomainError> {
+                    let mut stmt = raw_conn
+                        .prepare(
+                            r#"
+                        SELECT id, file_name, source_path, destination_path, sha256_hash,
+                               size_bytes, detected_mime, verdict_type, verdict_detail, inspected_at,
+                               purged_at
+                        FROM quarantine_logs
+                        WHERE id = ?1
+                        "#,
+                        )
+                        .map_err(map_storage_err)?;
+
+                    let raw_opt = stmt
+                        .query_row(params![id], row_to_raw_inspection_report)
+                        .optional()
+                        .map_err(map_storage_err)?;
+
+                    raw_opt.map(raw_to_inspection_report).transpose()
+                },
+            )
+            .await
+            .map_err(map_call_err)
+    }
+
+    async fn mark_report_purged(
+        &self,
+        id: i64,
+        purged_at: &str,
+        purged_by: &str,
+    ) -> Result<(), DomainError> {
+        let purged_at_owned = purged_at.to_owned();
+        let purged_by_owned = purged_by.to_owned();
+
+        self.conn
+            .call(move |raw_conn| -> Result<(), DomainError> {
+                let updated = raw_conn
+                    .execute(
+                        r#"
+                        UPDATE quarantine_logs
+                        SET purged_at = ?1, purged_by = ?2
+                        WHERE id = ?3
+                        "#,
+                        params![purged_at_owned, purged_by_owned, id],
+                    )
+                    .map_err(map_storage_err)?;
+
+                if updated == 0 {
+                    return Err(DomainError::ReportNotFound(id));
+                }
+
+                Ok(())
+            })
             .await
             .map_err(map_call_err)
     }
@@ -937,6 +989,65 @@ fn require_verdict_detail<'a>(
     })
 }
 
+fn apply_purged_status_migration_if_needed(
+    raw_conn: &tokio_rusqlite::rusqlite::Connection,
+) -> Result<(), DomainError> {
+    let mut stmt = raw_conn
+        .prepare("PRAGMA table_info(quarantine_logs)")
+        .map_err(map_storage_err)?;
+    let existing_columns = stmt
+        .query_map([], |row| row.get::<_, String>("name"))
+        .map_err(map_storage_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_storage_err)?;
+
+    let has_purged_at = existing_columns.iter().any(|col| col == "purged_at");
+    let has_purged_by = existing_columns.iter().any(|col| col == "purged_by");
+
+    if !has_purged_at && !has_purged_by {
+        raw_conn
+            .execute_batch(ADD_PURGED_STATUS_MIGRATION_SQL)
+            .map_err(map_storage_err)?;
+    } else {
+        if !has_purged_at {
+            raw_conn
+                .execute(
+                    "ALTER TABLE quarantine_logs ADD COLUMN purged_at TEXT NULL",
+                    [],
+                )
+                .map_err(map_storage_err)?;
+        }
+        if !has_purged_by {
+            raw_conn
+                .execute(
+                    "ALTER TABLE quarantine_logs ADD COLUMN purged_by TEXT NULL",
+                    [],
+                )
+                .map_err(map_storage_err)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn row_to_raw_inspection_report(
+    row: &tokio_rusqlite::Row<'_>,
+) -> tokio_rusqlite::rusqlite::Result<RawInspectionReport> {
+    Ok(RawInspectionReport {
+        id: row.get("id")?,
+        file_name: row.get("file_name")?,
+        source_path: row.get("source_path")?,
+        destination_path: row.get("destination_path")?,
+        sha256_hash: row.get("sha256_hash")?,
+        size_bytes: row.get("size_bytes")?,
+        detected_mime: row.get("detected_mime")?,
+        verdict_type: row.get("verdict_type")?,
+        verdict_detail: row.get("verdict_detail")?,
+        inspected_at: row.get("inspected_at")?,
+        purged_at: row.get("purged_at")?,
+    })
+}
+
 fn raw_to_inspection_report(raw: RawInspectionReport) -> Result<InspectionReport, DomainError> {
     let size_bytes = u64::try_from(raw.size_bytes).map_err(|err| {
         DomainError::StorageError(format!("Negative size_bytes value in database: {err}"))
@@ -958,6 +1069,7 @@ fn raw_to_inspection_report(raw: RawInspectionReport) -> Result<InspectionReport
         verdict: decode_verdict(&raw.verdict_type, raw.verdict_detail.as_deref())?,
         destination_path: raw.destination_path.map(PathBuf::from),
         inspected_at: parse_utc_timestamp(&raw.inspected_at)?,
+        purged_at: raw.purged_at,
     })
 }
 
@@ -995,6 +1107,7 @@ mod tests {
             verdict,
             destination_path: Some(PathBuf::from(format!("/isolated/{name}"))),
             inspected_at,
+            purged_at: None,
         }
     }
 
@@ -1170,6 +1283,7 @@ mod tests {
                 verdict: verdict.clone(),
                 destination_path: Some(PathBuf::from(format!("/approved/file_{idx}.pdf"))),
                 inspected_at: base_time + ChronoDuration::seconds(idx as i64),
+                purged_at: None,
             };
 
             let row_id = store
@@ -1234,6 +1348,7 @@ mod tests {
             },
             destination_path: None,
             inspected_at: older_time,
+            purged_at: None,
         };
         let id_old = store
             .save_report(&empty_file_report)

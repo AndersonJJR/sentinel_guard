@@ -9,6 +9,7 @@ use tokio::sync::{RwLock, mpsc, watch};
 use tracing_subscriber::EnvFilter;
 
 use sentinel_guard::application::inspect_file::InspectFileUseCase;
+use sentinel_guard::application::purge_isolated_file::PurgeIsolatedFileUseCase;
 use sentinel_guard::application::update_config::{UpdateConfigUseCase, validate_auxiliary_path};
 use sentinel_guard::domain::entities::RuntimeConfig;
 use sentinel_guard::domain::errors::DomainError;
@@ -67,8 +68,14 @@ async fn main() -> anyhow::Result<()> {
         hasher,
         magic_inspector,
         scanners,
-        quarantine_mover,
+        quarantine_mover.clone(),
         store.clone(),
+        runtime_config.clone(),
+    ));
+
+    let purge_isolated_file_use_case = Arc::new(PurgeIsolatedFileUseCase::new(
+        store.clone(),
+        quarantine_mover,
         runtime_config.clone(),
     ));
 
@@ -84,6 +91,7 @@ async fn main() -> anyhow::Result<()> {
         quarantine_repo: store,
         runtime_config: runtime_config.clone(),
         update_config_use_case,
+        purge_isolated_file_use_case,
         suricata_correlator,
         sse_broadcaster: sse_broadcaster.clone(),
         admin_api_token: bootstrap.admin_api_token.clone(),

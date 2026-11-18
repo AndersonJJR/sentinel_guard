@@ -20,9 +20,11 @@ use tokio::sync::{RwLock, watch};
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
 
+use sentinel_guard::application::purge_isolated_file::PurgeIsolatedFileUseCase;
 use sentinel_guard::application::update_config::UpdateConfigUseCase;
 use sentinel_guard::domain::entities::RuntimeConfig;
 use sentinel_guard::domain::ports::ConfigStore;
+use sentinel_guard::infrastructure::fs_watcher::FsQuarantineMover;
 use sentinel_guard::infrastructure::sqlite_repo::SqliteStore;
 use sentinel_guard::infrastructure::suricata_tail::SuricataCorrelator;
 use sentinel_guard::presentation::api_routes::{ApiState, build_api_router};
@@ -82,6 +84,11 @@ impl StaticAssetsTestServer {
             runtime_config.clone(),
             watcher_tx,
         ));
+        let purge_isolated_file_use_case = Arc::new(PurgeIsolatedFileUseCase::new(
+            store.clone(),
+            Arc::new(FsQuarantineMover::new()),
+            runtime_config.clone(),
+        ));
         let suricata_correlator = Arc::new(SuricataCorrelator::new(runtime_config.clone()));
         let sse_broadcaster = Arc::new(SseBroadcaster::new());
 
@@ -90,6 +97,7 @@ impl StaticAssetsTestServer {
             quarantine_repo: store,
             runtime_config,
             update_config_use_case,
+            purge_isolated_file_use_case,
             suricata_correlator,
             sse_broadcaster: sse_broadcaster.clone(),
             admin_api_token: SecretString::from(TEST_ADMIN_TOKEN.to_string()),

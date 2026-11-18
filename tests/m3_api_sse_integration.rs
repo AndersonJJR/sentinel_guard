@@ -23,6 +23,7 @@ use tokio::task::JoinHandle;
 use tower::ServiceExt;
 
 use sentinel_guard::application::inspect_file::InspectFileUseCase;
+use sentinel_guard::application::purge_isolated_file::PurgeIsolatedFileUseCase;
 use sentinel_guard::application::update_config::UpdateConfigUseCase;
 use sentinel_guard::domain::entities::{
     FileArtifact, InspectionReport, NetworkAlert, RuntimeConfig, SecurityVerdict,
@@ -105,8 +106,14 @@ impl E2eTestServer {
             hasher,
             magic_inspector,
             scanners,
-            quarantine_mover,
+            quarantine_mover.clone(),
             store.clone(),
+            runtime_config.clone(),
+        ));
+
+        let purge_isolated_file_use_case = Arc::new(PurgeIsolatedFileUseCase::new(
+            store.clone(),
+            quarantine_mover,
             runtime_config.clone(),
         ));
 
@@ -123,6 +130,7 @@ impl E2eTestServer {
             quarantine_repo: store.clone(),
             runtime_config: runtime_config.clone(),
             update_config_use_case,
+            purge_isolated_file_use_case,
             suricata_correlator,
             sse_broadcaster: sse_broadcaster.clone(),
             admin_api_token: SecretString::from(TEST_ADMIN_TOKEN.to_string()),
@@ -912,6 +920,7 @@ async fn e2e_http_auth_security_headers_and_not_found_over_real_tcp() {
         quarantine_repo: server.state.quarantine_repo.clone(),
         runtime_config: server.state.runtime_config.clone(),
         update_config_use_case: server.state.update_config_use_case.clone(),
+        purge_isolated_file_use_case: server.state.purge_isolated_file_use_case.clone(),
         suricata_correlator: server.state.suricata_correlator.clone(),
         sse_broadcaster: server.state.sse_broadcaster.clone(),
         admin_api_token: SecretString::from("   ".to_string()),
@@ -1088,6 +1097,7 @@ async fn e2e_rest_health_config_reports_and_suricata_alerts_with_real_sqlite() {
             },
             destination_path: Some(server.approved_dir.join(format!("bulk_{seq:03}.pdf"))),
             inspected_at: future_base + ChronoDuration::milliseconds(seq),
+            purged_at: None,
         };
         server
             .store

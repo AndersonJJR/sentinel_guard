@@ -98,6 +98,25 @@ const EXTENSION_POLICIES: &[(&[&str], ExtensionPolicy)] = &[
     ),
     (&["pdf"], ExtensionPolicy::BinaryMagic(&["application/pdf"])),
     (
+        &["epub"],
+        ExtensionPolicy::BinaryMagic(&["application/epub+zip", "application/zip"]),
+    ),
+    (
+        &["mobi", "azw3"],
+        ExtensionPolicy::BinaryMagic(&[
+            "application/x-mobipocket-ebook",
+            "application/octet-stream",
+        ]),
+    ),
+    (
+        &["djvu"],
+        ExtensionPolicy::BinaryMagic(&["image/vnd.djvu", "image/x-djvu"]),
+    ),
+    (
+        &["fb2"],
+        ExtensionPolicy::PlainText(&["text/plain", "text/xml", "application/xml"]),
+    ),
+    (
         &["jpg", "jpeg"],
         ExtensionPolicy::BinaryMagic(&["image/jpeg"]),
     ),
@@ -110,9 +129,22 @@ const EXTENSION_POLICIES: &[(&[&str], ExtensionPolicy)] = &[
         ExtensionPolicy::BinaryMagic(&["video/x-matroska"]),
     ),
     (&["avi"], ExtensionPolicy::BinaryMagic(&["video/x-msvideo"])),
+    (&["webm"], ExtensionPolicy::BinaryMagic(&["video/webm"])),
+    (&["mov"], ExtensionPolicy::BinaryMagic(&["video/quicktime"])),
+    (&["flv"], ExtensionPolicy::BinaryMagic(&["video/x-flv"])),
+    (&["wmv"], ExtensionPolicy::BinaryMagic(&["video/x-ms-wmv"])),
     (&["mp3"], ExtensionPolicy::BinaryMagic(&["audio/mpeg"])),
     (&["zip"], ExtensionPolicy::BinaryMagic(&["application/zip"])),
     (&["gz"], ExtensionPolicy::BinaryMagic(&["application/gzip"])),
+    (&["xz"], ExtensionPolicy::BinaryMagic(&["application/x-xz"])),
+    (
+        &["zst"],
+        ExtensionPolicy::BinaryMagic(&["application/zstd"]),
+    ),
+    (
+        &["bz2"],
+        ExtensionPolicy::BinaryMagic(&["application/x-bzip2"]),
+    ),
     (
         &["tar"],
         ExtensionPolicy::BinaryMagic(&["application/x-tar"]),
@@ -1198,6 +1230,15 @@ mod tests {
         // Known binary magic formats: matching Clean, mismatched MaliciousSpoofing, None CorruptedOrUnreadable
         let binary_cases = [
             (".PDF", "application/pdf", "pdf"),
+            ("epub", "application/epub+zip", "epub"),
+            ("epub", "application/zip", "epub"),
+            ("mobi", "application/x-mobipocket-ebook", "mobi"),
+            ("azw3", "application/x-mobipocket-ebook", "azw3"),
+            ("webm", "video/webm", "webm"),
+            ("mov", "video/quicktime", "mov"),
+            ("xz", "application/x-xz", "xz"),
+            ("zst", "application/zstd", "zst"),
+            ("bz2", "application/x-bzip2", "bz2"),
             ("JPG", "image/jpeg", "jpg"),
             ("jpeg", "image/jpeg", "jpeg"),
             ("png", "image/png", "png"),

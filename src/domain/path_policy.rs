@@ -1,6 +1,6 @@
 //! Pure domain path validation and system directory protection policies.
 
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use crate::domain::errors::DomainError;
 
@@ -174,6 +174,45 @@ pub fn sanitize_file_name(source_path: &Path) -> Result<String, DomainError> {
     Ok(name.to_string())
 }
 
+/// Resolves and validates the target path of an isolated file strictly inside `<quarantine_dir>/.isolated/`.
+pub fn resolve_isolated_file_path(
+    quarantine_dir: &Path,
+    sanitized_name: &str,
+) -> Result<PathBuf, DomainError> {
+    validate_absolute_non_system_path(quarantine_dir, "Quarantine directory")?;
+
+    if sanitized_name.contains('\0')
+        || sanitized_name.contains('/')
+        || sanitized_name.contains('\\')
+    {
+        return Err(DomainError::PathTraversalAttempt(format!(
+            "Isolated file name contains forbidden path separator or null byte: {sanitized_name}"
+        )));
+    }
+
+    let validated_name = sanitize_file_name(Path::new(sanitized_name))?;
+    if validated_name != sanitized_name {
+        return Err(DomainError::PathTraversalAttempt(format!(
+            "Isolated file name failed strict normalization check: {sanitized_name}"
+        )));
+    }
+
+    let isolated_dir = quarantine_dir.join(".isolated");
+    let target_path = isolated_dir.join(&validated_name);
+
+    reject_forbidden_system_dir(&target_path)?;
+    if target_path.parent() != Some(isolated_dir.as_path())
+        || !target_path.starts_with(&isolated_dir)
+    {
+        return Err(DomainError::PathTraversalAttempt(format!(
+            "Resolved isolated file path escaped '.isolated' directory: {}",
+            target_path.display()
+        )));
+    }
+
+    Ok(target_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,6 +358,52 @@ mod tests {
         assert!(matches!(
             validate_absolute_non_system_path(Path::new("/etc/"), "Watch"),
             Err(DomainError::ForbiddenSystemDirectory(_))
+        ));
+    }
+
+    #[test]
+    fn resolve_isolated_file_path_enforces_strict_containment_and_sanitization() {
+        let q_dir = Path::new("/var/sentinel/quarantine");
+        let resolved = resolve_isolated_file_path(q_dir, "malware_payload.exe")
+            .expect("valid isolated file path");
+        assert_eq!(
+            resolved,
+            PathBuf::from("/var/sentinel/quarantine/.isolated/malware_payload.exe")
+        );
+
+        for traversal in [
+            "../secret.txt",
+            "sub/malware.exe",
+            "sub\\malware.exe",
+            "..",
+            "bad\0name.exe",
+        ] {
+            assert!(
+                matches!(
+                    resolve_isolated_file_path(q_dir, traversal),
+                    Err(DomainError::PathTraversalAttempt(_))
+                ),
+                "expected PathTraversalAttempt for {traversal:?}"
+            );
+        }
+
+        for invalid in ["", ".", "bad\nname.exe"] {
+            assert!(
+                matches!(
+                    resolve_isolated_file_path(q_dir, invalid),
+                    Err(DomainError::InvalidPath(_))
+                ),
+                "expected InvalidPath for {invalid:?}"
+            );
+        }
+
+        assert!(matches!(
+            resolve_isolated_file_path(Path::new("/etc/sentinel"), "malware.exe"),
+            Err(DomainError::ForbiddenSystemDirectory(_))
+        ));
+        assert!(matches!(
+            resolve_isolated_file_path(Path::new("relative/quarantine"), "malware.exe"),
+            Err(DomainError::InvalidPath(_))
         ));
     }
 }

@@ -98,6 +98,7 @@ impl InspectFileUseCase {
             verdict,
             destination_path: Some(destination_path),
             inspected_at: Utc::now(),
+            purged_at: None,
         };
 
         let report_id = self.quarantine_repo.save_report(&report).await?;
@@ -334,6 +335,28 @@ mod tests {
             _limit: u32,
         ) -> Result<Vec<InspectionReport>, DomainError> {
             Ok(self.saved.lock().expect("saved mutex").clone())
+        }
+
+        async fn find_report_by_id(
+            &self,
+            id: i64,
+        ) -> Result<Option<InspectionReport>, DomainError> {
+            Ok(self
+                .saved
+                .lock()
+                .expect("saved mutex")
+                .iter()
+                .find(|r| r.id == Some(id))
+                .cloned())
+        }
+
+        async fn mark_report_purged(
+            &self,
+            _id: i64,
+            _purged_at: &str,
+            _purged_by: &str,
+        ) -> Result<(), DomainError> {
+            Ok(())
         }
     }
 

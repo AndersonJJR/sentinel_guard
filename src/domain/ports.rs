@@ -52,6 +52,19 @@ pub trait QuarantineMover: Send + Sync {
     ) -> Result<PathBuf, DomainError>;
 }
 
+/// Permanently removes isolated files from `<quarantine_dir>/.isolated/`.
+#[async_trait]
+pub trait IsolatedFilePurger: Send + Sync {
+    /// Deletes the isolated file `<quarantine_dir>/.isolated/<sanitized_name>` safely.
+    ///
+    /// Returns `Ok(())` if the file is already absent from disk.
+    async fn purge_isolated_file(
+        &self,
+        quarantine_dir: &Path,
+        sanitized_name: &str,
+    ) -> Result<(), DomainError>;
+}
+
 /// Persistent storage contract for dynamic [`RuntimeConfig`].
 #[async_trait]
 pub trait ConfigStore: Send + Sync {
@@ -70,4 +83,15 @@ pub trait QuarantineRepo: Send + Sync {
 
     /// Lists up to `limit` most recent inspection reports ordered newest-first.
     async fn list_recent_reports(&self, limit: u32) -> Result<Vec<InspectionReport>, DomainError>;
+
+    /// Fetches a single inspection report by its primary key `id`.
+    async fn find_report_by_id(&self, id: i64) -> Result<Option<InspectionReport>, DomainError>;
+
+    /// Marks an inspection report as permanently purged with audit timestamp and actor.
+    async fn mark_report_purged(
+        &self,
+        id: i64,
+        purged_at: &str,
+        purged_by: &str,
+    ) -> Result<(), DomainError>;
 }
