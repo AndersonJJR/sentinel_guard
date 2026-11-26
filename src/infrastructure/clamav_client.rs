@@ -21,6 +21,9 @@ use crate::infrastructure::magic_bytes::{STREAM_CHUNK_SIZE, open_regular_file_sa
 /// Default timeout applied to ClamAV socket connection, streaming writes, and response reads.
 pub const DEFAULT_CLAMD_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Default maximum file size streamed to `clamd` (`25 MB`, safely below `clamd.conf` `StreamMaxLength 25M`).
+pub const DEFAULT_CLAMD_MAX_STREAM_BYTES: u64 = 25_000_000;
+
 /// Upper bound on bytes read from a `clamd` response to prevent unbounded memory allocation.
 const MAX_CLAMD_RESPONSE_BYTES: usize = 4_096;
 
@@ -36,19 +39,34 @@ const CLAMD_CMD_PING: &[u8] = b"zPING\0";
 pub struct ClamAvScanner {
     runtime_config: Arc<RwLock<RuntimeConfig>>,
     timeout: Duration,
+    max_stream_bytes: Option<u64>,
 }
 
 impl ClamAvScanner {
-    /// Creates a new [`ClamAvScanner`] with [`DEFAULT_CLAMD_TIMEOUT`].
+    /// Creates a new [`ClamAvScanner`] with [`DEFAULT_CLAMD_TIMEOUT`] and [`DEFAULT_CLAMD_MAX_STREAM_BYTES`].
     pub fn new(runtime_config: Arc<RwLock<RuntimeConfig>>) -> Self {
         Self::with_timeout(runtime_config, DEFAULT_CLAMD_TIMEOUT)
     }
 
-    /// Creates a new [`ClamAvScanner`] with a custom per-operation I/O `timeout`.
+    /// Creates a new [`ClamAvScanner`] with a custom per-operation I/O `timeout` and [`DEFAULT_CLAMD_MAX_STREAM_BYTES`].
     pub fn with_timeout(runtime_config: Arc<RwLock<RuntimeConfig>>, timeout: Duration) -> Self {
+        Self::with_limits(
+            runtime_config,
+            timeout,
+            Some(DEFAULT_CLAMD_MAX_STREAM_BYTES),
+        )
+    }
+
+    /// Creates a new [`ClamAvScanner`] with a custom per-operation `timeout` and optional `max_stream_bytes` cap.
+    pub fn with_limits(
+        runtime_config: Arc<RwLock<RuntimeConfig>>,
+        timeout: Duration,
+        max_stream_bytes: Option<u64>,
+    ) -> Self {
         Self {
             runtime_config,
             timeout,
+            max_stream_bytes,
         }
     }
 
@@ -119,6 +137,21 @@ impl FileScanner for ClamAvScanner {
             let mut file = open_regular_file_safely(&artifact.path).await?;
             let socket_path = self.current_socket_path().await;
             let validated_socket = validate_socket_path(&socket_path).await?;
+
+            let file_len = file.metadata().await?.len();
+            if let Some(limit) = self.max_stream_bytes
+                && file_len > limit
+            {
+                tracing::warn!(
+                    scanner = self.name(),
+                    file_name = %artifact.sanitized_name,
+                    size_bytes = file_len,
+                    max_stream_bytes = limit,
+                    "Skipping ClamAV zINSTREAM because file exceeds configured stream size limit"
+                );
+                return Ok(SecurityVerdict::Clean);
+            }
+
             let mut stream = connect_clamd(&validated_socket, self.timeout).await?;
 
             if let Err(failure) = stream_file_instream(&mut file, &mut stream, self.timeout).await {
@@ -1066,5 +1099,55 @@ mod tests {
         assert!(matches!(ping_err, DomainError::InspectionError(_)));
 
         server_task.await.expect("midstream server finished");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scanner_skips_instream_when_file_exceeds_max_stream_bytes_but_scans_within_limit() {
+        let dir = tempdir().expect("tempdir");
+        let socket_path = dir.path().join("clamd_limit.ctl");
+        let listener = UnixListener::bind(&socket_path).expect("bind limit listener");
+
+        let eicar_payload =
+            b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*".to_vec();
+        let small_eicar = dir.path().join("small_eicar.txt");
+        let large_file = dir.path().join("large_pkg.bin");
+        std::fs::write(&small_eicar, &eicar_payload).expect("write small eicar");
+        std::fs::write(&large_file, vec![0x41u8; 2_048]).expect("write large file");
+
+        let server_task = tokio::spawn(async move {
+            // Only the <= limit file should connect and stream to clamd.
+            let (mut s1, _) = listener.accept().await.expect("accept small file");
+            let data = read_instream_request(&mut s1).await;
+            assert_eq!(data, eicar_payload);
+            s1.write_all(b"stream: Win.Test.EICAR_HDB-1 FOUND\0")
+                .await
+                .expect("reply eicar");
+        });
+
+        let scanner = ClamAvScanner::with_limits(
+            test_runtime_config(socket_path),
+            Duration::from_secs(2),
+            Some(1_024),
+        );
+
+        let large_verdict = scanner
+            .scan(&make_artifact(&large_file, 2_048))
+            .await
+            .expect("oversized file should skip clamd stream safely");
+        assert_eq!(large_verdict, SecurityVerdict::Clean);
+
+        let small_verdict = scanner
+            .scan(&make_artifact(&small_eicar, 68))
+            .await
+            .expect("within-limit file must still be scanned by clamd");
+        assert_eq!(
+            small_verdict,
+            SecurityVerdict::MaliciousSignature {
+                threat_name: "Win.Test.EICAR_HDB-1".to_string(),
+            }
+        );
+
+        server_task.await.expect("limit server finished");
     }
 }
