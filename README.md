@@ -56,28 +56,31 @@ Ele atua como uma camada automatizada de inspeção, quarentena e contenção en
 
 Cada etapa do pipeline segue o princípio de **Zero-Trust** e I/O em streaming com memória constante:
 
-1. **Monitoramento em tempo real (`IN_CLOSE_WRITE`) — `src/infrastructure/fs_watcher.rs`**:
-   - O `InotifyWatcher` monitora de forma não recursiva o diretório de quarentena via Linux `inotify` (crate `notify`), disparando a inspeção somente em eventos `AccessKind::Close(AccessMode::Write)` (`IN_CLOSE_WRITE`), ou seja, após o término da escrita do arquivo.
+1. **Monitoramento recursivo em tempo real (`IN_CLOSE_WRITE` e pastas) — `src/infrastructure/fs_watcher.rs`**:
+   - O `InotifyWatcher` monitora **recursivamente** o diretório de quarentena e seus subdiretórios via Linux `inotify` (crate `notify`), disparando a inspeção em eventos `AccessKind::Close(AccessMode::Write)` (`IN_CLOSE_WRITE`), movimentação de pastas (`RenameMode::To`) e varredura segura de subdiretórios recém-criados.
+   - Rastreia escritas ativas (`active_writes`) e valida estabilidade de tamanho/timestamp antes de enfileirar arquivos em varreduras de diretórios, evitando inspeção prematura durante transferências em andamento (ex.: cópias via Samba).
    - Suporta *hot-reload* automático do diretório observado sempre que a configuração é alterada via API.
 
 2. **Sanitização de caminho, proteção contra *Path Traversal* e *Hardening* — `src/domain/path_policy.rs` e `src/infrastructure/fs_watcher.rs`**:
    - Rejeita nomes inválidos, `..`, *null bytes*, symlinks (inclusive em diretórios ancestrais), diretórios críticos do sistema (`/etc`, `/bin`, `/usr`, `/root`, `/sbin`, `/lib`, `/lib64`, `/proc`, `/sys`, `/dev`, `/boot`, `/`) e desvios TOCTOU verificando identidade (`dev`/`ino`).
-   - Remove permissões de execução imediatamente antes da análise (`0o640` em quarentena/aprovados; `0o600` para arquivos isolados).
+   - Remove permissões de execução imediatamente antes da análise (`0o640` em quarentena/aprovados; `0o600` para arquivos isolados). Caso o arquivo de origem pertença a outro usuário (ex.: compartilhamento Samba com `force user = root`), o *hardening* é garantido na cópia de destino com propriedade do daemon.
 
 3. **Leitura em streaming de `64 KB`, Hash SHA-256 e *Magic Bytes* — `src/infrastructure/magic_bytes.rs`**:
    - **Nunca carrega arquivos inteiros na RAM**: o `StreamingHasher` lê o arquivo em *chunks* fixos de `64 KB` (`65.536` bytes) via `tokio::fs::File` para calcular o digest SHA-256 e o tamanho total.
-   - O `MagicBytesInspector` inspeciona os primeiros até `8 KB` do arquivo utilizando a crate `infer` (e detecção auxiliar de executáveis/binários) e confronta o MIME real com a extensão declarada para identificar **extension spoofing** (ex.: binário ELF/PE renomeado para `.pdf` ou `.jpg`) e bloquear extensões executáveis/ativas perigosas.
+   - O `MagicBytesInspector` inspeciona os primeiros até `8 KB` do arquivo utilizando a crate `infer` (com refinamento EBML Matroska para `.mkv` e detecção auxiliar de executáveis/binários) e confronta o MIME real com a extensão declarada para identificar **extension spoofing** (ex.: binário ELF/PE renomeado para `.pdf` ou `.jpg`) e bloquear extensões executáveis/ativas perigosas.
+   - Suporta pacotes compactados multi-volume RAR (`.rar`, `.r00`–`.r99`), vídeos (`.mkv`, `.mp4`, `.webm`, `.avi`, `.mov`, `.flv`, `.wmv`), áudios (`.mp3`, `.wav`, `.flac`, `.ogg`, `.m4a`), imagens (`.jpg`, `.png`, `.gif`, `.webp`, `.bmp`), documentos e metadados de pacotes (`.pdf`, `.epub`, `.txt`, `.md`, `.csv`, `.json`, `.yaml`, `.toml`, `.xml`, `.sfv`, `.nfo`, `.srt`, `.vtt`).
 
 4. **Varredura Antivírus via socket Unix `INSTREAM` no ClamAV — `src/infrastructure/clamav_client.rs`**:
    - O `ClamAvScanner` conecta-se diretamente ao Unix domain socket do `clamd` e transmite o conteúdo em *streaming* usando o comando `zINSTREAM\0` em blocos de `64 KB`, sem jamais expor caminhos do sistema de arquivos ao daemon antivírus e com timeout configurável (padrão de `30s`).
+   - Respeita um limite máximo de tamanho para streaming (padrão de `25_000_000` bytes, alinhado ao `StreamMaxLength 25M` do `clamd.conf`, configurável via variável de ambiente `CLAMD_MAX_STREAM_BYTES`, onde `0` desativa o limite), mantendo a validação de caminho e socket para todos os arquivos.
 
 5. **Correlação assíncrona com alertas de rede do Suricata IDS — `src/infrastructure/suricata_tail.rs`**:
    - O `SuricataCorrelator` realiza *tail* assíncrono incremental do arquivo NDJSON `eve.json` com `BufReader` (limite estrito de `64 KB` por linha e janela inicial máxima de `256 KB`), tratando rotação/truncamento de logs via `dev`/`ino` e tamanho.
    - Mantém um *ring buffer* limitado em memória (máximo de `1.024` alertas dentro da janela padrão de `600s` e severidade `<= 2`). Caso haja alerta ativo compatível durante a inspeção, emite o veredito `SuspiciousNetworkCorrelation`.
 
-6. **Disposição final e Persistência SQLite — `src/infrastructure/fs_watcher.rs` e `src/infrastructure/sqlite_repo.rs`**:
-   - **Aprovados (`SecurityVerdict::Clean`)**: movidos de forma atômica (ou por cópia segura em streaming de `64 KB` + `fsync` entre filesystems diferentes) para `approved_dir` com permissão `0o640` e proteção contra colisão de nomes.
-   - **Reprovados (`MaliciousSpoofing`, `MaliciousSignature`, `SuspiciousNetworkCorrelation`, `CorruptedOrUnreadable`)**: isolados em `<quarantine_dir>/.isolated` (diretório `0o700`, arquivo `0o600` sem permissão de execução).
+6. **Disposição final seletiva e Persistência SQLite — `src/infrastructure/fs_watcher.rs` e `src/infrastructure/sqlite_repo.rs`**:
+   - **Aprovados (`SecurityVerdict::Clean`)**: movidos de forma atômica (ou por cópia segura em streaming de `64 KB` + `fsync` em caso de `EXDEV` ou `EPERM`/`EACCES` em *hard link* de arquivos de terceiros) para `approved_dir` preservando a hierarquia de subpastas, com permissão `0o640` nos arquivos, `0o750` nos subdiretórios e proteção contra colisão de nomes.
+   - **Reprovados (`MaliciousSpoofing`, `MaliciousSignature`, `SuspiciousNetworkCorrelation`, `CorruptedOrUnreadable`)**: isolados individualmente em `<quarantine_dir>/.isolated` (diretório `0o700`, arquivo `0o600` sem permissão de execução), mantendo os demais arquivos limpos da mesma pasta liberados normalmente e removendo subdiretórios vazios da quarentena após o processamento.
    - **Persistência**: o `SqliteStore` utiliza `tokio-rusqlite` (SQLite embutido em modo `WAL`) para gravar relatórios de auditoria (`quarantine_logs`) e configurações operacionais (`system_config`).
 
 7. **Servidor Web Único (API REST + SSE + SPA Vue 3) — `src/presentation/`**:
@@ -128,7 +131,8 @@ sentinel_guard/
     ├── m2_suricata_integration.rs
     ├── m3_api_sse_integration.rs
     ├── m3_static_assets_integration.rs
-    └── m4_purge_integration.rs
+    ├── m4_purge_integration.rs
+    └── m5_recursive_folders_integration.rs
 ```
 
 ---
@@ -176,6 +180,7 @@ Edite o arquivo `.env` preenchendo o valor gerado em `ADMIN_API_TOKEN` e ajustan
 | `DEFAULT_QUARANTINE_DIR` | `/mnt/samba_quarantine` | Diretório inicial monitorado para arquivos não confiáveis (*seed* inicial gravado no SQLite na 1ª execução). |
 | `DEFAULT_APPROVED_DIR` | `/mnt/homelab_storage/incoming` | Diretório inicial de destino para arquivos aprovados como `Clean` (*seed* inicial no SQLite). |
 | `CLAMD_SOCKET_PATH` | `/var/run/clamav/clamd.ctl` | Caminho absoluto do Unix domain socket do daemon `clamd` (ClamAV). |
+| `CLAMD_MAX_STREAM_BYTES` | `25000000` *(opcional)* | Limite máximo em bytes enviado ao `clamd` via `zINSTREAM` (padrão `25000000`, alinhado a `StreamMaxLength 25M`; defina `0` para desativar). |
 | `SURICATA_EVE_PATH` | `/var/log/suricata/eve.json` | Caminho absoluto do arquivo `eve.json` gerado pelo Suricata IDS. |
 
 > **Nota sobre persistência de caminhos:** Na primeira execução, `DEFAULT_QUARANTINE_DIR`, `DEFAULT_APPROVED_DIR`, `CLAMD_SOCKET_PATH` e `SURICATA_EVE_PATH` são gravados na tabela `system_config` do SQLite. Alterações posteriores feitas via API (`PATCH /api/v1/config`) ou pelo dashboard sobrescrevem os valores persistidos no banco sem exigir reinício do daemon.
