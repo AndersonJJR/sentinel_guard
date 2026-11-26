@@ -71,6 +71,14 @@ const EXTENSION_POLICIES: &[(&[&str], ExtensionPolicy)] = &[
     ),
     (&["txt", "log"], ExtensionPolicy::PlainText(&["text/plain"])),
     (
+        &["sfv", "nfo", "srt", "vtt"],
+        ExtensionPolicy::PlainText(&["text/plain"]),
+    ),
+    (
+        &["xml"],
+        ExtensionPolicy::PlainText(&["text/plain", "text/xml", "application/xml"]),
+    ),
+    (
         &["md"],
         ExtensionPolicy::PlainText(&["text/plain", "text/markdown"]),
     ),
@@ -123,6 +131,7 @@ const EXTENSION_POLICIES: &[(&[&str], ExtensionPolicy)] = &[
     (&["png"], ExtensionPolicy::BinaryMagic(&["image/png"])),
     (&["gif"], ExtensionPolicy::BinaryMagic(&["image/gif"])),
     (&["webp"], ExtensionPolicy::BinaryMagic(&["image/webp"])),
+    (&["bmp"], ExtensionPolicy::BinaryMagic(&["image/bmp"])),
     (&["mp4"], ExtensionPolicy::BinaryMagic(&["video/mp4"])),
     (
         &["mkv"],
@@ -134,6 +143,13 @@ const EXTENSION_POLICIES: &[(&[&str], ExtensionPolicy)] = &[
     (&["flv"], ExtensionPolicy::BinaryMagic(&["video/x-flv"])),
     (&["wmv"], ExtensionPolicy::BinaryMagic(&["video/x-ms-wmv"])),
     (&["mp3"], ExtensionPolicy::BinaryMagic(&["audio/mpeg"])),
+    (&["wav"], ExtensionPolicy::BinaryMagic(&["audio/x-wav"])),
+    (&["flac"], ExtensionPolicy::BinaryMagic(&["audio/x-flac"])),
+    (&["ogg"], ExtensionPolicy::BinaryMagic(&["audio/ogg"])),
+    (
+        &["m4a"],
+        ExtensionPolicy::BinaryMagic(&["audio/m4a", "audio/mp4"]),
+    ),
     (&["zip"], ExtensionPolicy::BinaryMagic(&["application/zip"])),
     (&["gz"], ExtensionPolicy::BinaryMagic(&["application/gzip"])),
     (&["xz"], ExtensionPolicy::BinaryMagic(&["application/x-xz"])),
@@ -260,7 +276,13 @@ impl MimeValidator for MagicBytesInspector {
 
         let header_slice = &header[..total_read];
         if let Some(kind) = infer::get(header_slice) {
-            return Ok(Some(kind.mime_type().to_string()));
+            let mime = if kind.mime_type() == "video/webm" && is_matroska_ebml_header(header_slice)
+            {
+                "video/x-matroska"
+            } else {
+                kind.mime_type()
+            };
+            return Ok(Some(mime.to_string()));
         }
 
         if let Some(exec_mime) = detect_executable_magic_fallback(header_slice) {
@@ -400,6 +422,14 @@ fn verify_unix_file_identity(
     Ok(())
 }
 
+fn is_matroska_ebml_header(header: &[u8]) -> bool {
+    if !header.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return false;
+    }
+    let window = &header[..header.len().min(64)];
+    window.windows(11).any(|w| w == b"\x42\x82\x88matroska")
+}
+
 fn detect_executable_magic_fallback(header: &[u8]) -> Option<&'static str> {
     if header.starts_with(b"\x7fELF") {
         return Some("application/x-executable");
@@ -425,11 +455,20 @@ fn is_dangerous_executable_mime(mime: &str) -> bool {
         .any(|dangerous| mime.eq_ignore_ascii_case(dangerous))
 }
 
+fn is_rar_split_extension(ext: &str) -> bool {
+    let bytes = ext.as_bytes();
+    bytes.len() == 3 && bytes[0] == b'r' && bytes[1].is_ascii_digit() && bytes[2].is_ascii_digit()
+}
+
 fn lookup_extension_policy(ext: &str) -> Option<ExtensionPolicy> {
     EXTENSION_POLICIES
         .iter()
         .find(|(extensions, _)| extensions.contains(&ext))
         .map(|(_, policy)| *policy)
+        .or_else(|| {
+            is_rar_split_extension(ext)
+                .then_some(ExtensionPolicy::BinaryMagic(&["application/vnd.rar"]))
+        })
 }
 
 fn evaluate_policy(
@@ -1455,5 +1494,182 @@ mod tests {
             inspector.detect_mime(&traversal).await,
             Err(DomainError::PathTraversalAttempt(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn scanner_validates_rar_split_volumes_and_package_metadata_safely() {
+        let dir = tempdir().expect("tempdir");
+        let hasher = StreamingHasher::new();
+        let inspector = MagicBytesInspector::new();
+
+        // Valid multi-volume RAR split extensions (.r00, .r61, .r77, .r99) with RAR magic -> Clean
+        for ext in ["r00", "r61", "r77", "r99"] {
+            let split_path = dir.path().join(format!("package.{ext}"));
+            let mut rar_bytes = vec![0u8; 64];
+            rar_bytes[..7].copy_from_slice(b"Rar!\x1a\x07\x00");
+            std::fs::write(&split_path, &rar_bytes).expect("write rar split");
+
+            let (sha256_hash, size_bytes) =
+                hasher.calculate_sha256(&split_path).await.expect("hash");
+            let detected_mime = inspector.detect_mime(&split_path).await.expect("mime");
+            assert_eq!(detected_mime.as_deref(), Some("application/vnd.rar"));
+
+            let artifact = FileArtifact {
+                path: split_path.clone(),
+                sanitized_name: format!("package.{ext}"),
+                extension: Some(ext.to_string()),
+                size_bytes,
+                sha256_hash,
+                detected_mime,
+            };
+            assert_eq!(
+                inspector.scan(&artifact).await.expect("scan rar split"),
+                SecurityVerdict::Clean
+            );
+        }
+
+        // Spoofed ELF, PE, and PNG disguised as .r61 -> MaliciousSpoofing
+        for (label, header, expected_mime) in [
+            (
+                "elf",
+                b"\x7fELF\x02\x01\x01\x00".as_slice(),
+                "application/x-executable",
+            ),
+            (
+                "pe",
+                b"MZ\x90\x00\x03\x00\x00\x00".as_slice(),
+                "application/vnd.microsoft.portable-executable",
+            ),
+            (
+                "png",
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".as_slice(),
+                "image/png",
+            ),
+        ] {
+            let spoofed = dir.path().join(format!("spoof_{label}.r61"));
+            let mut bytes = vec![0u8; 64];
+            bytes[..header.len()].copy_from_slice(header);
+            std::fs::write(&spoofed, &bytes).expect("write spoofed r61");
+            let detected_mime = inspector.detect_mime(&spoofed).await.expect("mime");
+            let artifact = make_artifact(
+                &format!("spoof_{label}.r61"),
+                Some("r61"),
+                64,
+                detected_mime.as_deref(),
+            );
+            assert_eq!(
+                inspector.scan(&artifact).await.expect("scan spoofed r61"),
+                SecurityVerdict::MaliciousSpoofing {
+                    expected_ext: "r61".to_string(),
+                    actual_mime: expected_mime.to_string(),
+                }
+            );
+        }
+
+        // Corrupted plain text inside .r61 -> CorruptedOrUnreadable
+        let corrupted = make_artifact("broken.r61", Some("r61"), 32, None);
+        assert_eq!(
+            inspector.scan(&corrupted).await.expect("scan broken r61"),
+            SecurityVerdict::CorruptedOrUnreadable {
+                reason: "missing or invalid magic bytes for .r61".to_string(),
+            }
+        );
+
+        // Non-matching extensions (.r100, .r1, .rab) must NOT be treated as RAR split volumes
+        for non_split in ["r100", "r1", "rab"] {
+            assert!(!is_rar_split_extension(non_split));
+            let artifact = make_artifact(
+                &format!("archive.{non_split}"),
+                Some(non_split),
+                64,
+                Some("application/vnd.rar"),
+            );
+            assert_eq!(
+                inspector.scan(&artifact).await.expect("scan non-split"),
+                SecurityVerdict::MaliciousSpoofing {
+                    expected_ext: non_split.to_string(),
+                    actual_mime: "application/vnd.rar".to_string(),
+                }
+            );
+        }
+
+        // Plain-text package metadata & subtitle extensions (.sfv, .nfo, .srt, .vtt, .xml) -> Clean
+        for (name, ext, body) in [
+            ("release.sfv", "sfv", b"file.rar deadbeef\n".as_slice()),
+            (
+                "release.nfo",
+                "nfo",
+                b"Course release notes UTF-8\n".as_slice(),
+            ),
+            (
+                "lesson.srt",
+                "srt",
+                b"1\n00:00:01,000 --> 00:00:02,000\nHi\n".as_slice(),
+            ),
+            (
+                "lesson.vtt",
+                "vtt",
+                b"WEBVTT\n\n00:01.000 --> 00:02.000\nHi\n".as_slice(),
+            ),
+            (
+                "manifest.xml",
+                "xml",
+                b"<?xml version=\"1.0\"?><root/>\n".as_slice(),
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).expect("write metadata");
+            let detected_mime = inspector.detect_mime(&path).await.expect("mime");
+            let artifact =
+                make_artifact(name, Some(ext), body.len() as u64, detected_mime.as_deref());
+            assert_eq!(
+                inspector.scan(&artifact).await.expect("scan metadata"),
+                SecurityVerdict::Clean,
+                "expected Clean for {name} (mime={detected_mime:?})"
+            );
+        }
+
+        // Standard FFmpeg/mkvmerge EBML MKV header (DocType matroska at offset 21..32) -> video/x-matroska -> Clean for .mkv
+        let mkv_path = dir.path().join("lesson.mkv");
+        let mkv_bytes: [u8; 32] = [
+            0x1A, 0x45, 0xDF, 0xA3, 0xA3, 0x42, 0x86, 0x81, 0x01, 0x42, 0xF7, 0x81, 0x01, 0x42,
+            0xF2, 0x81, 0x04, 0x42, 0xF3, 0x81, 0x08, 0x42, 0x82, 0x88, b'm', b'a', b't', b'r',
+            b'o', b's', b'k', b'a',
+        ];
+        std::fs::write(&mkv_path, mkv_bytes).expect("write mkv");
+        let mkv_mime = inspector.detect_mime(&mkv_path).await.expect("mkv mime");
+        assert_eq!(mkv_mime.as_deref(), Some("video/x-matroska"));
+        let mkv_artifact = make_artifact("lesson.mkv", Some("mkv"), 32, mkv_mime.as_deref());
+        assert_eq!(
+            inspector.scan(&mkv_artifact).await.expect("scan mkv"),
+            SecurityVerdict::Clean
+        );
+
+        // Standard WebM EBML header -> video/webm -> Clean for .webm, MaliciousSpoofing if disguised as .mkv
+        let webm_path = dir.path().join("clip.webm");
+        let webm_bytes: [u8; 32] = [
+            0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01, 0x42, 0xF7, 0x81, 0x01, 0x42,
+            0xF2, 0x81, 0x04, 0x42, 0xF3, 0x81, 0x08, 0x42, 0x82, 0x84, b'w', b'e', b'b', b'm',
+            0x42, 0x87, 0x81, 0x02,
+        ];
+        std::fs::write(&webm_path, webm_bytes).expect("write webm");
+        let webm_mime = inspector.detect_mime(&webm_path).await.expect("webm mime");
+        assert_eq!(webm_mime.as_deref(), Some("video/webm"));
+        let webm_artifact = make_artifact("clip.webm", Some("webm"), 32, webm_mime.as_deref());
+        assert_eq!(
+            inspector.scan(&webm_artifact).await.expect("scan webm"),
+            SecurityVerdict::Clean
+        );
+        let spoofed_mkv = make_artifact("clip.mkv", Some("mkv"), 32, webm_mime.as_deref());
+        assert_eq!(
+            inspector
+                .scan(&spoofed_mkv)
+                .await
+                .expect("scan webm as mkv"),
+            SecurityVerdict::MaliciousSpoofing {
+                expected_ext: "mkv".to_string(),
+                actual_mime: "video/webm".to_string(),
+            }
+        );
     }
 }
