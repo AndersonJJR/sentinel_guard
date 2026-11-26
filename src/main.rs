@@ -1,9 +1,10 @@
 //! Composition root and daemon entrypoint for Sentinel Guard.
 
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use tokio::sync::{RwLock, mpsc, watch};
 use tracing_subscriber::EnvFilter;
@@ -13,9 +14,11 @@ use sentinel_guard::application::purge_isolated_file::PurgeIsolatedFileUseCase;
 use sentinel_guard::application::update_config::{UpdateConfigUseCase, validate_auxiliary_path};
 use sentinel_guard::domain::entities::RuntimeConfig;
 use sentinel_guard::domain::errors::DomainError;
-use sentinel_guard::domain::path_policy::ensure_distinct_non_nested_dirs;
+use sentinel_guard::domain::path_policy::{ISOLATED_SUBDIR_NAME, ensure_distinct_non_nested_dirs};
 use sentinel_guard::domain::ports::{ConfigStore, FileScanner};
-use sentinel_guard::infrastructure::clamav_client::ClamAvScanner;
+use sentinel_guard::infrastructure::clamav_client::{
+    ClamAvScanner, DEFAULT_CLAMD_MAX_STREAM_BYTES, DEFAULT_CLAMD_TIMEOUT,
+};
 use sentinel_guard::infrastructure::config_env::BootstrapConfig;
 use sentinel_guard::infrastructure::fs_watcher::{
     FsQuarantineMover, InotifyWatcher, validate_real_directory,
@@ -26,7 +29,8 @@ use sentinel_guard::infrastructure::suricata_tail::SuricataCorrelator;
 use sentinel_guard::presentation::api_routes::{ApiState, build_api_router};
 use sentinel_guard::presentation::sse_broadcaster::{SseBroadcaster, SseEvent};
 
-const WATCHER_EVENT_CHANNEL_CAPACITY: usize = 256;
+const WATCHER_EVENT_CHANNEL_CAPACITY: usize = 4096;
+const MAX_CONCURRENT_INSPECTIONS: usize = 4;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -34,6 +38,8 @@ async fn main() -> anyhow::Result<()> {
 
     let bootstrap = BootstrapConfig::from_env()?;
     let bind_addr = parse_bind_address(&bootstrap.bind_address)?;
+    let clamd_max_stream_bytes =
+        parse_clamd_max_stream_bytes(std::env::var("CLAMD_MAX_STREAM_BYTES").ok().as_deref())?;
     let store = Arc::new(SqliteStore::connect_and_migrate(&bootstrap.database_url).await?);
 
     let default_runtime_config = bootstrap.to_default_runtime_config();
@@ -55,7 +61,11 @@ async fn main() -> anyhow::Result<()> {
 
     let hasher = Arc::new(StreamingHasher::new());
     let magic_inspector = Arc::new(MagicBytesInspector::new());
-    let clamav_scanner = Arc::new(ClamAvScanner::new(runtime_config.clone()));
+    let clamav_scanner = Arc::new(ClamAvScanner::with_limits(
+        runtime_config.clone(),
+        DEFAULT_CLAMD_TIMEOUT,
+        clamd_max_stream_bytes,
+    ));
     let suricata_correlator = Arc::new(SuricataCorrelator::new(runtime_config.clone()));
     let scanners: Vec<Arc<dyn FileScanner>> = vec![
         magic_inspector.clone(),
@@ -131,6 +141,8 @@ async fn main() -> anyhow::Result<()> {
 
     let mut watcher_result: Option<Result<Result<(), DomainError>, tokio::task::JoinError>> = None;
     let mut http_result: Option<Result<std::io::Result<()>, tokio::task::JoinError>> = None;
+    let in_flight: Arc<StdMutex<HashSet<PathBuf>>> = Arc::new(StdMutex::new(HashSet::new()));
+    let mut inspection_tasks = tokio::task::JoinSet::new();
 
     loop {
         tokio::select! {
@@ -160,7 +172,7 @@ async fn main() -> anyhow::Result<()> {
                 event_rx.close();
                 break;
             }
-            maybe_path = event_rx.recv() => {
+            maybe_path = event_rx.recv(), if inspection_tasks.len() < MAX_CONCURRENT_INSPECTIONS => {
                 let Some(path) = maybe_path else {
                     tracing::info!("Watcher event channel closed; stopping daemon event loop");
                     let _ = shutdown_tx.send(true);
@@ -168,8 +180,32 @@ async fn main() -> anyhow::Result<()> {
                     break;
                 };
 
-                process_watcher_event(&path, &runtime_config, &inspect_use_case, &sse_broadcaster).await;
+                let runtime_config_task = Arc::clone(&runtime_config);
+                let inspect_use_case_task = Arc::clone(&inspect_use_case);
+                let sse_broadcaster_task = Arc::clone(&sse_broadcaster);
+                let in_flight_task = Arc::clone(&in_flight);
+                inspection_tasks.spawn(async move {
+                    process_watcher_event(
+                        &path,
+                        &runtime_config_task,
+                        &inspect_use_case_task,
+                        &sse_broadcaster_task,
+                        &in_flight_task,
+                    )
+                    .await;
+                });
             }
+            Some(join_res) = inspection_tasks.join_next(), if !inspection_tasks.is_empty() => {
+                if let Err(err) = join_res {
+                    tracing::error!(error = %err, "File inspection task failed");
+                }
+            }
+        }
+    }
+
+    while let Some(res) = inspection_tasks.join_next().await {
+        if let Err(err) = res {
+            tracing::error!(error = %err, "In-flight inspection task failed during shutdown");
         }
     }
 
@@ -229,6 +265,18 @@ fn parse_bind_address(raw: &str) -> Result<SocketAddr, DomainError> {
         .map_err(|err| DomainError::ConfigError(format!("Invalid BIND_ADDRESS '{trimmed}': {err}")))
 }
 
+fn parse_clamd_max_stream_bytes(raw: Option<&str>) -> Result<Option<u64>, DomainError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Some(DEFAULT_CLAMD_MAX_STREAM_BYTES));
+    };
+
+    let parsed = trimmed.parse::<u64>().map_err(|err| {
+        DomainError::ConfigError(format!("Invalid CLAMD_MAX_STREAM_BYTES '{trimmed}': {err}"))
+    })?;
+
+    Ok((parsed > 0).then_some(parsed))
+}
+
 fn init_tracing() -> anyhow::Result<()> {
     let filter = match EnvFilter::try_from_default_env() {
         Ok(env_filter) => env_filter,
@@ -243,25 +291,80 @@ fn init_tracing() -> anyhow::Result<()> {
     Ok(())
 }
 
+struct InFlightGuard {
+    in_flight: Arc<StdMutex<HashSet<PathBuf>>>,
+    path: PathBuf,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut guard = match self.in_flight.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.remove(&self.path);
+    }
+}
+
+fn try_acquire_in_flight(
+    in_flight: &Arc<StdMutex<HashSet<PathBuf>>>,
+    path: &Path,
+) -> Option<InFlightGuard> {
+    let key = path.to_path_buf();
+    let inserted = {
+        let mut guard = match in_flight.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.insert(key.clone())
+    };
+    inserted.then_some(InFlightGuard {
+        in_flight: Arc::clone(in_flight),
+        path: key,
+    })
+}
+
 async fn process_watcher_event(
     path: &Path,
     runtime_config: &RwLock<RuntimeConfig>,
     inspect_use_case: &InspectFileUseCase,
     sse_broadcaster: &SseBroadcaster,
+    in_flight: &Arc<StdMutex<HashSet<PathBuf>>>,
 ) {
     let current_quarantine_dir = {
         let guard = runtime_config.read().await;
         guard.quarantine_dir.clone()
     };
 
-    if path.parent() != Some(current_quarantine_dir.as_path()) {
+    let Ok(rel_path) = path.strip_prefix(&current_quarantine_dir) else {
         tracing::debug!(
             path = %path.display(),
             quarantine_dir = %current_quarantine_dir.display(),
             "Ignoring filesystem event outside active quarantine directory"
         );
         return;
+    };
+
+    let is_isolated = matches!(
+        rel_path.components().next(),
+        Some(Component::Normal(first)) if first == ISOLATED_SUBDIR_NAME
+    );
+    if rel_path.as_os_str().is_empty() || is_isolated {
+        tracing::debug!(
+            path = %path.display(),
+            quarantine_dir = %current_quarantine_dir.display(),
+            "Ignoring filesystem event for quarantine root or isolated subdirectory"
+        );
+        return;
     }
+
+    let Some(_in_flight_guard) = try_acquire_in_flight(in_flight, path) else {
+        tracing::debug!(
+            path = %path.display(),
+            "Skipping duplicate filesystem event; file is already under inspection"
+        );
+        return;
+    };
 
     match inspect_use_case.execute(path).await {
         Ok(report) => {
@@ -274,6 +377,12 @@ async fn process_watcher_event(
                 "Inspection pipeline finished for file"
             );
             let _ = sse_broadcaster.publish(SseEvent::InspectionCompleted { report });
+        }
+        Err(DomainError::IoError(ref io_err)) if io_err.kind() == ErrorKind::NotFound => {
+            tracing::debug!(
+                path = %path.display(),
+                "File vanished before inspection (likely already moved by an earlier event)"
+            );
         }
         Err(err) => {
             tracing::error!(
@@ -684,18 +793,22 @@ mod tests {
         let canonical_root = std::fs::canonicalize(root.path()).expect("canonical root");
         let q_dir = canonical_root.join("quarantine");
         let a_dir = canonical_root.join("approved");
-        std::fs::create_dir_all(&q_dir).expect("mkdir q_dir");
+        std::fs::create_dir_all(q_dir.join("curso_rust")).expect("mkdir q_dir/curso_rust");
+        std::fs::create_dir_all(q_dir.join(".isolated")).expect("mkdir .isolated");
         std::fs::create_dir_all(&a_dir).expect("mkdir a_dir");
 
-        let file_path = q_dir.join("note.txt");
+        let file_path = q_dir.join("curso_rust/note.txt");
         std::fs::write(&file_path, b"hello sentinel guard").expect("write test file");
+
+        let iso_path = q_dir.join(".isolated/ignored.txt");
+        std::fs::write(&iso_path, b"ignored").expect("write iso_path");
 
         let store = Arc::new(
             SqliteStore::connect_and_migrate("sqlite::memory:")
                 .await
                 .expect("in-memory sqlite"),
         );
-        let runtime_config = Arc::new(RwLock::new(sample_config(q_dir.clone(), a_dir)));
+        let runtime_config = Arc::new(RwLock::new(sample_config(q_dir.clone(), a_dir.clone())));
         let hasher = Arc::new(StreamingHasher::new());
         let magic_inspector = Arc::new(MagicBytesInspector::new());
         let scanners: Vec<Arc<dyn FileScanner>> = vec![magic_inspector.clone()];
@@ -711,6 +824,7 @@ mod tests {
 
         let broadcaster = SseBroadcaster::new();
         let mut rx = broadcaster.subscribe();
+        let in_flight = Arc::new(StdMutex::new(HashSet::new()));
 
         // Event outside active quarantine directory is ignored without publishing SSE.
         process_watcher_event(
@@ -718,16 +832,180 @@ mod tests {
             &runtime_config,
             &inspect_use_case,
             &broadcaster,
+            &in_flight,
         )
         .await;
         assert!(rx.try_recv().is_err());
 
-        // Event inside active quarantine directory inspects and publishes InspectionCompleted.
-        process_watcher_event(&file_path, &runtime_config, &inspect_use_case, &broadcaster).await;
+        // Event inside .isolated is ignored without publishing SSE.
+        process_watcher_event(
+            &iso_path,
+            &runtime_config,
+            &inspect_use_case,
+            &broadcaster,
+            &in_flight,
+        )
+        .await;
+        assert!(rx.try_recv().is_err());
+
+        // Event inside nested quarantine subdirectory inspects and publishes InspectionCompleted.
+        process_watcher_event(
+            &file_path,
+            &runtime_config,
+            &inspect_use_case,
+            &broadcaster,
+            &in_flight,
+        )
+        .await;
         let event = rx.recv().await.expect("receive InspectionCompleted");
         assert!(matches!(
             event,
-            SseEvent::InspectionCompleted { report } if report.artifact.sanitized_name == "note.txt"
+            SseEvent::InspectionCompleted { report }
+                if report.artifact.sanitized_name == "curso_rust/note.txt"
         ));
+        assert!(a_dir.join("curso_rust/note.txt").exists());
+
+        // Duplicate event after file already moved (NotFound) is handled quietly without publishing SSE.
+        process_watcher_event(
+            &file_path,
+            &runtime_config,
+            &inspect_use_case,
+            &broadcaster,
+            &in_flight,
+        )
+        .await;
+        assert!(rx.try_recv().is_err());
+        assert!(in_flight.lock().expect("in_flight lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn process_watcher_event_deduplicates_concurrent_duplicate_events_for_same_path() {
+        use async_trait::async_trait;
+        use sentinel_guard::domain::entities::{FileArtifact, SecurityVerdict};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        struct BlockingScanner {
+            calls: Arc<AtomicUsize>,
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl FileScanner for BlockingScanner {
+            fn name(&self) -> &'static str {
+                "blocking_test_scanner"
+            }
+
+            async fn scan(&self, _artifact: &FileArtifact) -> Result<SecurityVerdict, DomainError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(SecurityVerdict::Clean)
+            }
+        }
+
+        let root = tempdir().expect("tempdir");
+        let canonical_root = std::fs::canonicalize(root.path()).expect("canonical root");
+        let q_dir = canonical_root.join("quarantine");
+        let a_dir = canonical_root.join("approved");
+        std::fs::create_dir_all(q_dir.join("curso_rust")).expect("mkdir q_dir/curso_rust");
+        std::fs::create_dir_all(&a_dir).expect("mkdir a_dir");
+
+        let file_path = q_dir.join("curso_rust/dup.txt");
+        std::fs::write(&file_path, b"concurrent duplicate test").expect("write test file");
+
+        let store = Arc::new(
+            SqliteStore::connect_and_migrate("sqlite::memory:")
+                .await
+                .expect("in-memory sqlite"),
+        );
+        let runtime_config = Arc::new(RwLock::new(sample_config(q_dir, a_dir.clone())));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let hasher = Arc::new(StreamingHasher::new());
+        let magic_inspector = Arc::new(MagicBytesInspector::new());
+        let blocking_scanner: Arc<dyn FileScanner> = Arc::new(BlockingScanner {
+            calls: calls.clone(),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let scanners: Vec<Arc<dyn FileScanner>> = vec![magic_inspector.clone(), blocking_scanner];
+        let mover = Arc::new(FsQuarantineMover::new());
+        let inspect_use_case = Arc::new(InspectFileUseCase::new(
+            hasher,
+            magic_inspector,
+            scanners,
+            mover,
+            store,
+            runtime_config.clone(),
+        ));
+
+        let broadcaster = Arc::new(SseBroadcaster::new());
+        let mut rx = broadcaster.subscribe();
+        let in_flight = Arc::new(StdMutex::new(HashSet::new()));
+
+        let path_1 = file_path.clone();
+        let cfg_1 = runtime_config.clone();
+        let uc_1 = inspect_use_case.clone();
+        let sse_1 = broadcaster.clone();
+        let inflight_1 = in_flight.clone();
+        let first_task = tokio::spawn(async move {
+            process_watcher_event(&path_1, &cfg_1, &uc_1, &sse_1, &inflight_1).await;
+        });
+
+        started.notified().await;
+
+        // Second concurrent duplicate event must return immediately without scanning again.
+        process_watcher_event(
+            &file_path,
+            &runtime_config,
+            &inspect_use_case,
+            &broadcaster,
+            &in_flight,
+        )
+        .await;
+
+        release.notify_one();
+        first_task.await.expect("first task join");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let event = rx.recv().await.expect("receive single InspectionCompleted");
+        assert!(matches!(
+            event,
+            SseEvent::InspectionCompleted { report }
+                if report.artifact.sanitized_name == "curso_rust/dup.txt"
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(a_dir.join("curso_rust/dup.txt").exists());
+        assert!(in_flight.lock().expect("in_flight lock").is_empty());
+    }
+
+    #[test]
+    fn parse_clamd_max_stream_bytes_handles_defaults_zero_positive_and_invalid_values() {
+        assert_eq!(
+            parse_clamd_max_stream_bytes(None).expect("default None"),
+            Some(DEFAULT_CLAMD_MAX_STREAM_BYTES)
+        );
+        assert_eq!(
+            parse_clamd_max_stream_bytes(Some("   ")).expect("blank uses default"),
+            Some(DEFAULT_CLAMD_MAX_STREAM_BYTES)
+        );
+        assert_eq!(
+            parse_clamd_max_stream_bytes(Some("0")).expect("zero disables limit"),
+            None
+        );
+        assert_eq!(
+            parse_clamd_max_stream_bytes(Some(" 52428800 ")).expect("positive integer"),
+            Some(52_428_800)
+        );
+
+        for invalid in ["-1", "25M", "abc"] {
+            let err =
+                parse_clamd_max_stream_bytes(Some(invalid)).expect_err("invalid limit must fail");
+            assert!(matches!(err, DomainError::ConfigError(_)));
+        }
     }
 }
