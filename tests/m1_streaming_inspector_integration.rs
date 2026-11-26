@@ -62,6 +62,7 @@ impl QuarantineMover for TempFilesystemMover {
     async fn move_to_approved(
         &self,
         source: &Path,
+        _quarantine_dir: &Path,
         approved_dir: &Path,
     ) -> Result<PathBuf, DomainError> {
         tokio::fs::create_dir_all(approved_dir).await?;

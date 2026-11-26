@@ -37,10 +37,11 @@ pub trait QuarantineMover: Send + Sync {
     /// Enforces restrictive non-executable file permissions (`0o600` when isolated, `0o640` otherwise).
     async fn harden_permissions(&self, path: &Path, isolated: bool) -> Result<(), DomainError>;
 
-    /// Moves a verified clean file from quarantine into `approved_dir`.
+    /// Moves a verified clean file from `quarantine_dir` into `approved_dir`, preserving relative subfolders.
     async fn move_to_approved(
         &self,
         source: &Path,
+        quarantine_dir: &Path,
         approved_dir: &Path,
     ) -> Result<PathBuf, DomainError>;
 

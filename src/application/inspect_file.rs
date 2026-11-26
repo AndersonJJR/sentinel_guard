@@ -8,8 +8,8 @@ use tokio::sync::RwLock;
 
 use crate::domain::entities::{FileArtifact, InspectionReport, RuntimeConfig, SecurityVerdict};
 use crate::domain::errors::DomainError;
-use crate::domain::path_policy::reject_forbidden_system_dir;
 pub use crate::domain::path_policy::sanitize_file_name;
+use crate::domain::path_policy::{format_relative_subpath, sanitize_relative_subpath};
 use crate::domain::ports::{
     FileScanner, HashCalculator, MimeValidator, QuarantineMover, QuarantineRepo,
 };
@@ -46,20 +46,11 @@ impl InspectFileUseCase {
 
     /// Executes the full inspection pipeline for `source_path` and persists an [`InspectionReport`].
     pub async fn execute(&self, source_path: &Path) -> Result<InspectionReport, DomainError> {
-        let sanitized_name = sanitize_file_name(source_path)?;
-        let extension = FileArtifact::normalize_extension(Path::new(&sanitized_name));
-
         let config = self.runtime_config.read().await.clone();
 
-        reject_forbidden_system_dir(source_path)?;
-        if !source_path.starts_with(&config.quarantine_dir) || source_path == config.quarantine_dir
-        {
-            return Err(DomainError::PathTraversalAttempt(format!(
-                "Source path '{}' is outside configured quarantine directory '{}'",
-                source_path.display(),
-                config.quarantine_dir.display()
-            )));
-        }
+        let rel_subpath = sanitize_relative_subpath(&config.quarantine_dir, source_path)?;
+        let sanitized_name = format_relative_subpath(&rel_subpath)?;
+        let extension = FileArtifact::normalize_extension(&rel_subpath);
 
         self.quarantine_mover
             .harden_permissions(source_path, false)
@@ -82,7 +73,7 @@ impl InspectFileUseCase {
         let destination_path = match &verdict {
             SecurityVerdict::Clean => {
                 self.quarantine_mover
-                    .move_to_approved(source_path, &config.approved_dir)
+                    .move_to_approved(source_path, &config.quarantine_dir, &config.approved_dir)
                     .await?
             }
             _ => {
@@ -254,6 +245,7 @@ mod tests {
         async fn move_to_approved(
             &self,
             source: &Path,
+            quarantine_dir: &Path,
             approved_dir: &Path,
         ) -> Result<PathBuf, DomainError> {
             self.events
@@ -269,8 +261,8 @@ mod tests {
                 .lock()
                 .expect("approved mutex")
                 .push((source.to_path_buf(), approved_dir.to_path_buf()));
-            let file_name = source.file_name().expect("file name");
-            Ok(approved_dir.join(file_name))
+            let rel = source.strip_prefix(quarantine_dir).unwrap_or(source);
+            Ok(approved_dir.join(rel))
         }
 
         async fn isolate_rejected(
@@ -1145,5 +1137,85 @@ mod tests {
             .await
             .expect_err("save_report failure must propagate");
         assert!(matches!(err, DomainError::StorageError(_)));
+    }
+
+    #[tokio::test]
+    async fn execute_preserves_nested_subpath_in_sanitized_name_and_approved_destination() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let scanner_called = Arc::new(AtomicBool::new(false));
+        let mover = Arc::new(MockQuarantineMover::new(events.clone()));
+        let repo = Arc::new(MockQuarantineRepo::new(88, events.clone()));
+
+        let use_case = InspectFileUseCase::new(
+            Arc::new(MockHasher {
+                result: Ok(("f".repeat(64), 8_192)),
+                events: events.clone(),
+            }),
+            Arc::new(MockMimeValidator {
+                mime: Ok(Some("video/mp4".to_string())),
+                events: events.clone(),
+            }),
+            vec![Arc::new(MockScanner {
+                scanner_name: "magic_bytes_inspector",
+                verdict: SecurityVerdict::Clean,
+                called: scanner_called.clone(),
+                events: events.clone(),
+            })],
+            mover.clone(),
+            repo.clone(),
+            test_runtime_config(),
+        );
+
+        let source = PathBuf::from("/var/sentinel/quarantine/curso_rust/modulo_1/aula.mp4");
+        let report = use_case
+            .execute(&source)
+            .await
+            .expect("nested clean inspection should succeed");
+
+        assert!(scanner_called.load(Ordering::SeqCst));
+        assert_eq!(report.id, Some(88));
+        assert_eq!(
+            report.artifact.sanitized_name,
+            "curso_rust/modulo_1/aula.mp4"
+        );
+        assert_eq!(report.artifact.extension.as_deref(), Some("mp4"));
+        assert_eq!(
+            report.destination_path,
+            Some(PathBuf::from(
+                "/var/sentinel/approved/curso_rust/modulo_1/aula.mp4"
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_files_inside_isolated_subdirectory_before_invoking_any_port() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mover = Arc::new(MockQuarantineMover::new(events.clone()));
+        let repo = Arc::new(MockQuarantineRepo::new(1, events.clone()));
+        let use_case = InspectFileUseCase::new(
+            Arc::new(MockHasher {
+                result: Ok(("f".repeat(64), 64)),
+                events: events.clone(),
+            }),
+            Arc::new(MockMimeValidator {
+                mime: Ok(None),
+                events: events.clone(),
+            }),
+            vec![],
+            mover.clone(),
+            repo.clone(),
+            test_runtime_config(),
+        );
+
+        let isolated_path = Path::new("/var/sentinel/quarantine/.isolated/evil.exe");
+        let err = use_case
+            .execute(isolated_path)
+            .await
+            .expect_err("files inside .isolated must be rejected");
+        assert!(matches!(err, DomainError::PathTraversalAttempt(_)));
+        assert!(events.lock().expect("lock").is_empty());
+        assert!(mover.approved_calls.lock().expect("lock").is_empty());
+        assert!(mover.isolated_calls.lock().expect("lock").is_empty());
+        assert!(repo.saved.lock().expect("lock").is_empty());
     }
 }

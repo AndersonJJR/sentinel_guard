@@ -7,6 +7,7 @@ use tokio::sync::RwLock;
 
 use crate::domain::entities::{RuntimeConfig, SecurityVerdict};
 use crate::domain::errors::DomainError;
+use crate::domain::path_policy::extract_isolated_filename_from_destination;
 use crate::domain::ports::{IsolatedFilePurger, QuarantineRepo};
 
 const PURGE_ACTOR_ADMIN_API: &str = "admin_api";
@@ -73,8 +74,15 @@ impl PurgeIsolatedFileUseCase {
             guard.quarantine_dir.clone()
         };
 
+        let isolated_file_name = match report.destination_path.as_deref() {
+            Some(dest_path) => {
+                extract_isolated_filename_from_destination(&quarantine_dir, dest_path)?
+            }
+            None => report.artifact.sanitized_name.clone(),
+        };
+
         self.file_purger
-            .purge_isolated_file(&quarantine_dir, &report.artifact.sanitized_name)
+            .purge_isolated_file(&quarantine_dir, &isolated_file_name)
             .await?;
 
         let purged_at = Utc::now().to_rfc3339();
@@ -315,5 +323,64 @@ mod tests {
         assert_eq!(marked.len(), 1);
         assert_eq!(marked[0].0, 3);
         assert_eq!(marked[0].2, "admin_api");
+    }
+
+    #[tokio::test]
+    async fn execute_purges_nested_isolated_report_using_flat_destination_filename() {
+        let mut nested_report = sample_report(
+            10,
+            "curso_rust/crack.pdf",
+            SecurityVerdict::MaliciousSpoofing {
+                expected_ext: "pdf".to_string(),
+                actual_mime: "application/x-executable".to_string(),
+            },
+            None,
+        );
+        nested_report.destination_path = Some(PathBuf::from(
+            "/var/sentinel/quarantine/.isolated/curso_rust__crack.pdf",
+        ));
+
+        let repo = Arc::new(MockRepo::new(vec![nested_report]));
+        let purger = Arc::new(MockPurger::new());
+        let uc = PurgeIsolatedFileUseCase::new(repo.clone(), purger.clone(), sample_config());
+
+        let res = uc.execute(10).await.expect("nested purge succeeds");
+        assert_eq!(res.report_id, 10);
+        assert_eq!(res.file_name, "curso_rust/crack.pdf");
+        assert!(res.newly_purged);
+
+        let calls = purger.calls.lock().expect("lock");
+        assert_eq!(
+            *calls,
+            vec![(
+                PathBuf::from("/var/sentinel/quarantine"),
+                "curso_rust__crack.pdf".to_string()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_tampered_destination_path_outside_isolated_dir() {
+        let mut tampered_report = sample_report(
+            11,
+            "curso_rust/crack.pdf",
+            SecurityVerdict::MaliciousSignature {
+                threat_name: "Test.Trojan".to_string(),
+            },
+            None,
+        );
+        tampered_report.destination_path = Some(PathBuf::from("/var/sentinel/approved/secret.pdf"));
+
+        let repo = Arc::new(MockRepo::new(vec![tampered_report]));
+        let purger = Arc::new(MockPurger::new());
+        let uc = PurgeIsolatedFileUseCase::new(repo.clone(), purger.clone(), sample_config());
+
+        let err = uc
+            .execute(11)
+            .await
+            .expect_err("tampered destination_path outside .isolated must fail");
+        assert!(matches!(err, DomainError::PathTraversalAttempt(_)));
+        assert!(purger.calls.lock().expect("lock").is_empty());
+        assert!(repo.marked.lock().expect("lock").is_empty());
     }
 }
